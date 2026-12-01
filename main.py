@@ -1183,14 +1183,29 @@ async def cerca_stream(
                 es_hits = await _entscheidsuche_search(query_opt, 80, http, offset=0)
                 log.info("ES returned %d hits for query: %s", len(es_hits), query_opt[:80])
 
-                # Filtro CH_: unico filtro court (il secondo filtro _rileva_tipo era ridondante
-                # per ES ed è stato rimosso — OCL è disabilitato)
+                # Fallback: se Entscheidsuche (o il worker Cloudflare) non risponde o torna
+                # vuoto, si usa OpenCaseLaw. In condizioni normali OCL non viene chiamato.
+                if not es_hits:
+                    log.warning("ES vuoto o non raggiungibile, fallback su OpenCaseLaw: %s", query_opt[:80])
+                    yield sse({"type": "status",
+                               "message": "Una delle fonti non ha risposto: i risultati potrebbero essere limitati."})
+                    es_hits = await _ocl_search(query_opt, 80, http)
+                    log.info("OCL fallback returned %d hits", len(es_hits))
+
+                # Filtro federale/cantonale. Per i risultati ES si usa il prefisso CH_ dell'id;
+                # i risultati OCL (senza _es_id) si classificano dal nome del tribunale.
+                def _is_federal(h: dict) -> bool:
+                    es_id = h.get("_es_id") or ""
+                    if es_id:
+                        return es_id.startswith("CH_")
+                    return _rileva_tipo(h.get("court_name") or h.get("court") or "") == "federal"
+
                 if tipo_filter == "cantonal":
-                    hits = [h for h in es_hits if not (h.get("_es_id") or "").startswith("CH_")]
+                    hits = [h for h in es_hits if not _is_federal(h)]
                 elif tipo_filter == "all":
                     hits = list(es_hits)
                 else:  # federal o None
-                    hits = [h for h in es_hits if (h.get("_es_id") or "").startswith("CH_")]
+                    hits = [h for h in es_hits if _is_federal(h)]
 
                 log.info("After court filter tipo=%s: %d hits remain", tipo_filter, len(hits))
 
